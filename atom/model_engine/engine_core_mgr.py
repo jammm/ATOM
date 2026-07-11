@@ -16,6 +16,7 @@ from atom.config import Config
 from atom.model_engine.engine_core import EngineCore, EngineCoreRequestType
 from atom.model_engine.sequence import Sequence
 from atom.utils import (
+    envs,
     get_open_zmq_inproc_path,
     get_open_zmq_ipc_path,
     make_zmq_socket,
@@ -29,7 +30,12 @@ class CoreManager:
     def __init__(self, config: Config):
         self.label = "Engine Core Mgr"
         self._closed = False  # Track whether already closed
+        self._multi_node_dp = envs.is_set("ATOM_DP_SIZE_LOCAL")
         if config.enable_dp_attention:
+            if self._multi_node_dp:
+                raise NotImplementedError(
+                    "Native multi-node DP with --enable-dp-attention is not supported"
+                )
             self.local_engine_count = (
                 config.tensor_parallel_size * config.parallel_config.data_parallel_size
             )
@@ -39,7 +45,28 @@ class CoreManager:
             config.parallel_config.data_parallel_size = self.local_engine_count
             config.tensor_parallel_size = 1
         else:
-            self.local_engine_count = config.parallel_config.data_parallel_size
+            self.local_engine_count = (
+                config.parallel_config.data_parallel_size_local
+                if self._multi_node_dp
+                else config.parallel_config.data_parallel_size
+            )
+        self.global_dp_rank_start = (
+            config.parallel_config.data_parallel_rank if self._multi_node_dp else 0
+        )
+        global_dp_size = config.parallel_config.data_parallel_size
+        if self.local_engine_count < 1:
+            raise ValueError("data_parallel_size_local must be at least 1")
+        if not (
+            0
+            <= self.global_dp_rank_start
+            < self.global_dp_rank_start + self.local_engine_count
+            <= global_dp_size
+        ):
+            raise ValueError(
+                "Invalid multi-node DP rank range: "
+                f"start={self.global_dp_rank_start}, "
+                f"local_size={self.local_engine_count}, global_size={global_dp_size}"
+            )
         self.ctx = zmq.Context(io_threads=2)
         self.outputs_queue = queue.Queue[List[Sequence]]()
         self.stream_outputs_queue = queue.Queue()
@@ -62,26 +89,31 @@ class CoreManager:
         local_dp_ranks = []
 
         try:
-            for dp_rank in range(self.local_engine_count):
+            for local_dp_rank in range(self.local_engine_count):
+                global_dp_rank = self.global_dp_rank_start + local_dp_rank
                 logger.info(
-                    f"{self.label}: Creating EngineCore for DP rank {dp_rank}/{self.local_engine_count}"
+                    f"{self.label}: Creating EngineCore for global DP rank "
+                    f"{global_dp_rank}/{global_dp_size} (local rank "
+                    f"{local_dp_rank}/{self.local_engine_count})"
                 )
 
                 # Create config for this DP rank
                 import copy
 
                 rank_config = copy.deepcopy(config)
-                rank_config.parallel_config.data_parallel_rank = dp_rank
+                rank_config.parallel_config.data_parallel_rank = global_dp_rank
+                rank_config.parallel_config.data_parallel_rank_local = local_dp_rank
 
                 engine_core_process, addresses, local_dp_rank = launch_engine_core(
-                    rank_config, dp_rank
+                    rank_config, global_dp_rank, local_dp_rank
                 )
 
                 processes_info.append(
                     {
                         "process": engine_core_process,
                         "addresses": addresses,
-                        "dp_rank": dp_rank,
+                        "dp_rank": global_dp_rank,
+                        "local_dp_rank": local_dp_rank,
                         "config": rank_config,
                     }
                 )
@@ -92,7 +124,9 @@ class CoreManager:
                 for info, local_dp_rank in zip(processes_info, local_dp_ranks):
                     dp_rank = info["dp_rank"]
                     logger.info(
-                        f"{self.label}: Starting EngineCore for DP rank {dp_rank}/{self.local_engine_count}"
+                        f"{self.label}: Starting EngineCore for global DP rank "
+                        f"{dp_rank}/{global_dp_size} (local rank "
+                        f"{local_dp_rank}/{self.local_engine_count})"
                     )
 
                     if data_parallel:
@@ -399,11 +433,14 @@ class CoreManager:
             for seq in seqs:
                 requested_dp_rank = getattr(seq, "data_parallel_rank", None)
                 if requested_dp_rank is not None:
-                    dp_rank = int(requested_dp_rank)
+                    global_dp_rank = int(requested_dp_rank)
+                    dp_rank = global_dp_rank - self.global_dp_rank_start
                     if not 0 <= dp_rank < self.local_engine_count:
                         raise ValueError(
-                            f"Invalid data_parallel_rank={dp_rank}; "
-                            f"local_engine_count={self.local_engine_count}"
+                            f"data_parallel_rank={global_dp_rank} is not local; "
+                            f"local global-rank range is "
+                            f"[{self.global_dp_rank_start}, "
+                            f"{self.global_dp_rank_start + self.local_engine_count})"
                         )
                 else:
                     dp_rank = self._rr_counter % self.local_engine_count
@@ -413,11 +450,12 @@ class CoreManager:
             for dp_rank, rank_seqs in enumerate(dp_seqs):
                 if rank_seqs:
                     request_ids = [seq.id for seq in rank_seqs]
+                    global_dp_rank = self.global_dp_rank_start + dp_rank
                     logger.info(
                         "%s: Add %d request(s) to DP rank %d, sequence ids: %s",
                         self.label,
                         len(rank_seqs),
-                        dp_rank,
+                        global_dp_rank,
                         request_ids,
                     )
                     self.input_sockets[dp_rank].send_multipart(
@@ -544,7 +582,9 @@ class CoreManager:
         )
 
 
-def launch_engine_core(config: Config, dp_rank: int = 0):
+def launch_engine_core(
+    config: Config, dp_rank: int = 0, local_dp_rank: int | None = None
+):
     input_address = get_open_zmq_ipc_path()
     output_address = get_open_zmq_ipc_path()
     import torch
@@ -552,11 +592,16 @@ def launch_engine_core(config: Config, dp_rank: int = 0):
     if torch.multiprocessing.get_start_method(allow_none=True) is None:
         torch.multiprocessing.set_start_method("spawn", force=False)
 
+    if local_dp_rank is None:
+        local_dp_rank = dp_rank
     config.parallel_config.data_parallel_rank = dp_rank
-    config.parallel_config.data_parallel_rank_local = dp_rank
+    config.parallel_config.data_parallel_rank_local = local_dp_rank
 
     logger.info(
-        f"Creating EngineCore process: DP rank {dp_rank}, will use GPUs {dp_rank * config.tensor_parallel_size} to {(dp_rank + 1) * config.tensor_parallel_size - 1}"
+        f"Creating EngineCore process: global DP rank {dp_rank}, local DP rank "
+        f"{local_dp_rank}, will use GPUs "
+        f"{local_dp_rank * config.tensor_parallel_size} to "
+        f"{(local_dp_rank + 1) * config.tensor_parallel_size - 1}"
     )
 
     process = multiprocessing.Process(
@@ -572,5 +617,5 @@ def launch_engine_core(config: Config, dp_rank: int = 0):
     return (
         process,
         {"input_address": input_address, "output_address": output_address},
-        dp_rank,
+        local_dp_rank,
     )

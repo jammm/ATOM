@@ -87,12 +87,15 @@ class AsyncIOProc:
         # Auto-detects the GPU's local node by default; gated by
         # ATOM_NUMA_BIND. Must run before any large allocation / native
         # (mooncake) thread spawn so the mask is inherited by child threads and
-        # first-touch lands memory locally. The global GPU index is
-        # dp_rank*tp_size+tp_rank (engine_core_mgr GPU assignment).
+        # first-touch lands memory locally. GPU assignment is based on the
+        # node-local DP rank, which may differ from the global DP rank.
         try:
             cfg = args[0]
+            dp_rank_local = cfg.parallel_config.data_parallel_rank_local
+            if dp_rank_local is None:
+                dp_rank_local = cfg.parallel_config.data_parallel_rank
             gpu = (
-                cfg.parallel_config.data_parallel_rank * cfg.tensor_parallel_size + rank
+                dp_rank_local * cfg.tensor_parallel_size + rank
             )
             numa_bind_to_node(gpu, label)
         except Exception as e:

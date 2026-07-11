@@ -284,7 +284,7 @@ def gemm_a8w8_blockscale_preshuffle_impl(
     if gemm_a8w8_blockscale_bpreshuffle_triton is not None:
         weight_shuffled = weight.reshape(weight.shape[0] // 16, weight.shape[1] * 16)
         y = gemm_a8w8_blockscale_bpreshuffle_triton(
-            x, weight_shuffled, x_scale, w_scale, dtype
+            x, weight_shuffled, x_scale, w_scale, dtype, backend="triton"
         )
     else:
         y = gemm_a8w8_blockscale_bpreshuffle(x, weight, x_scale, w_scale, dtype)
