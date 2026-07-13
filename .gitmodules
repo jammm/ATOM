@@ -1,0 +1,4 @@
+[submodule "aiter"]
+	path = third_party/aiter
+	url = https://github.com/jammm/aiter.git
+	branch = jam/dsv4_multi
